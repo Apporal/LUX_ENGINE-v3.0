@@ -1,0 +1,1085 @@
+// ============================================================================
+//  NEURO_LUX v1.0
+//  A neural-network-based brightness controller for a single white RGB LED
+//  on ESP32-S3. Non-blocking, self-training, over-engineered, and yes,
+//  it actually works.
+//
+//  Pipeline (top-down):
+//     [State Machine]  --asks for easing-->  [Easing AI]
+//                                                 |
+//                                   +-------------+------------+
+//                                   |                          |
+//                              [MLP regressor]         [Transformer block]
+//                                   |                          |
+//                                   +-------------+------------+
+//                                                 |
+//                                         [Kalman filter]
+//                                                 |
+//                                         [EMA + Slew limiter]
+//                                                 |
+//                                          [Gamma LUT]
+//                                                 |
+//                                          [neopixelWrite]
+//
+//  Everything is static-allocated; nothing heap-fragments. Everything
+//  is non-blocking; loop() returns in well under 2 ms.
+// ============================================================================
+
+#include <Arduino.h>
+#include <math.h>
+#include <string.h>
+#include <stdint.h>
+
+// ============================================================================
+// SECTION 0: CONFIGURATION
+// ============================================================================
+
+#define RGB_LED_PIN             48          // 38 on some older S3 boards
+#define SERIAL_BAUD             115200
+
+// Easing MLP
+#define MLP_IN_DIM              1
+#define MLP_HID1_DIM            24
+#define MLP_HID2_DIM            24
+#define MLP_OUT_DIM             1
+#define MLP_TRAIN_STEPS         4000
+#define MLP_LR                  0.02f
+#define MLP_ADAM_BETA1          0.9f
+#define MLP_ADAM_BETA2          0.999f
+#define MLP_ADAM_EPS            1e-8f
+
+// Transformer
+#define TR_D_MODEL              8
+#define TR_SEQ_LEN              8
+#define TR_FFN_DIM              16
+#define TR_NUM_HEADS            1
+#define TR_INPUT_DIM            1
+
+// Filtering
+#define KALMAN_Q                0.001f
+#define KALMAN_R                0.05f
+#define EMA_ALPHA               0.35f
+#define MAX_SLEW_PER_MS         0.004f      // full-brightness units per ms
+
+// Controller
+#define FADE_IN_MS              1500
+#define HOLD_BRIGHT_MS          1000
+#define FADE_DIM_MS             1500
+#define HOLD_DIM_MS             1000
+#define FADE_OUT_MS             1500
+#define HOLD_SLEEP_MS           2000
+
+#define DIM_LEVEL               0.10f
+#define FULL_LEVEL              1.00f
+#define OFF_LEVEL               0.00f
+
+// Target color: warm white
+#define WARM_WHITE_R            255
+#define WARM_WHITE_G            220
+#define WARM_WHITE_B            180
+
+// ============================================================================
+// SECTION 1: MATH UTILITIES
+// ============================================================================
+
+static inline float clampf(float x, float lo, float hi) {
+    return x < lo ? lo : (x > hi ? hi : x);
+}
+
+static inline float lerpf(float a, float b, float t) {
+    return a + (b - a) * t;
+}
+
+static inline float smoothstep01(float t) {
+    t = clampf(t, 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+static inline float sigmoidf(float x) {
+    // Numerically stable sigmoid
+    if (x >= 0.0f) {
+        float e = expf(-x);
+        return 1.0f / (1.0f + e);
+    } else {
+        float e = expf(x);
+        return e / (1.0f + e);
+    }
+}
+
+static inline float tanhf_fast(float x) {
+    return tanhf(x);
+}
+
+// Deterministic LCG so training is reproducible per boot.
+static uint32_t rng_state = 0x12345678u;
+static inline uint32_t rng_next() {
+    rng_state = rng_state * 1664525u + 1013904223u;
+    return rng_state;
+}
+static inline float rng_unit() {
+    return (rng_next() >> 8) * (1.0f / 16777216.0f); // [0,1)
+}
+static inline float rng_normal() {
+    // Box-Muller
+    float u1 = rng_unit() + 1e-9f;
+    float u2 = rng_unit();
+    return sqrtf(-2.0f * logf(u1)) * cosf(6.28318530718f * u2);
+}
+
+// ============================================================================
+// SECTION 2: COLOR SCIENCE
+//   sRGB transfer, warm-white synthesis, linear light conversion.
+// ============================================================================
+
+// 256-entry gamma LUT (matches the perceptual curve from the original sketch).
+static const uint8_t gamma8[256] = {
+      0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+      0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  1,  1,  1,  1,
+      1,  1,  1,  1,  1,  1,  1,  1,  1,  2,  2,  2,  2,  2,  2,  2,
+      2,  3,  3,  3,  3,  3,  3,  3,  4,  4,  4,  4,  4,  5,  5,  5,
+      5,  6,  6,  6,  6,  7,  7,  7,  7,  8,  8,  8,  9,  9,  9, 10,
+     10, 10, 11, 11, 11, 12, 12, 13, 13, 13, 14, 14, 15, 15, 16, 16,
+     17, 17, 18, 18, 19, 19, 20, 20, 21, 21, 22, 22, 23, 24, 24, 25,
+     25, 26, 27, 27, 28, 29, 29, 30, 31, 32, 32, 33, 34, 35, 35, 36,
+     37, 38, 39, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 50,
+     51, 52, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 66, 67, 68,
+     69, 70, 72, 73, 74, 75, 77, 78, 79, 81, 82, 83, 85, 86, 87, 89,
+     90, 92, 93, 95, 96, 98, 99,101,102,104,105,107,109,110,112,114,
+    115,117,119,120,122,124,126,127,129,131,133,135,137,138,140,142,
+    144,146,148,150,152,154,156,158,160,162,164,167,169,171,173,175,
+    177,180,182,184,186,189,191,193,196,198,200,203,205,208,210,213,
+    215,218,220,223,225,228,231,233,236,239,241,244,247,249,252,255
+};
+
+// sRGB gamma (non-linear -> linear light).
+static inline float srgb_to_linear(float c) {
+    if (c <= 0.04045f) return c / 12.92f;
+    return powf((c + 0.055f) / 1.055f, 2.4f);
+}
+
+// Linear light -> sRGB gamma. Not used in the hot path (gamma LUT covers
+// 0-255 output), but included for symmetry and future use.
+static inline float linear_to_srgb(float c) {
+    if (c <= 0.0031308f) return 12.92f * c;
+    return 1.055f * powf(c, 1.0f / 2.4f) - 0.055f;
+}
+
+// Approximate warm-white via blackbody (Planckian locus approximation).
+// Returns 0-255 RGB.
+static void blackbody_to_rgb(float kelvin, uint8_t* r, uint8_t* g, uint8_t* b) {
+    kelvin = clampf(kelvin, 1000.0f, 40000.0f);
+    float t = kelvin / 100.0f;
+    float R, G, B;
+    if (t <= 66.0f) {
+        R = 255.0f;
+        G = 99.4708025861f * logf(t) - 161.1195681661f;
+    } else {
+        R = 329.698727446f * powf(t - 60.0f, -0.1332047592f);
+        G = 288.1221695283f * powf(t - 60.0f, -0.0755148492f);
+    }
+    if (t >= 66.0f) {
+        B = 255.0f;
+    } else if (t <= 19.0f) {
+        B = 0.0f;
+    } else {
+        B = 138.5177312231f * logf(t - 10.0f) - 305.0447927307f;
+    }
+    *r = (uint8_t)clampf(R, 0.0f, 255.0f);
+    *g = (uint8_t)clampf(G, 0.0f, 255.0f);
+    *b = (uint8_t)clampf(B, 0.0f, 255.0f);
+}
+
+// ============================================================================
+// SECTION 3: MATRIX PRIMITIVES
+//   Static-allocation only. Single-precision float. No dynamic allocation.
+// ============================================================================
+
+struct Matrix {
+    float* p;
+    int rows;
+    int cols;
+};
+
+static inline float  mat_at(const Matrix& m, int r, int c) { return m.p[r * m.cols + c]; }
+static inline float& mat_ref(Matrix& m, int r, int c)      { return m.p[r * m.cols + c]; }
+
+static void mat_fill(Matrix& m, float v) {
+    int n = m.rows * m.cols;
+    for (int i = 0; i < n; i++) m.p[i] = v;
+}
+
+static void mat_zero(Matrix& m) { mat_fill(m, 0.0f); }
+
+// Xavier uniform init for a [fan_in, fan_out] weight matrix.
+static void mat_xavier(Matrix& m, int fan_in, int fan_out) {
+    float limit = sqrtf(6.0f / (float)(fan_in + fan_out));
+    int n = m.rows * m.cols;
+    for (int i = 0; i < n; i++) m.p[i] = (rng_unit() * 2.0f - 1.0f) * limit;
+}
+
+// He-normal init.
+static void mat_he(Matrix& m, int fan_in) {
+    float std = sqrtf(2.0f / (float)fan_in);
+    int n = m.rows * m.cols;
+    for (int i = 0; i < n; i++) m.p[i] = rng_normal() * std;
+}
+
+// y = x @ W + b         x:[1,in]  W:[in,out]  b:[1,out]  y:[1,out]
+static void mat_apply_dense(const Matrix& x, const Matrix& W, const Matrix& b, Matrix& y) {
+    int in = W.rows, out = W.cols;
+    for (int j = 0; j < out; j++) {
+        float s = mat_at(b, 0, j);
+        for (int i = 0; i < in; i++) s += mat_at(x, 0, i) * mat_at(W, i, j);
+        mat_ref(y, 0, j) = s;
+    }
+}
+
+// dW += x^T @ dy        x:[1,in]  dy:[1,out]  dW:[in,out]
+static void mat_outer_accum(const Matrix& x, const Matrix& dy, Matrix& dW) {
+    int in = x.cols, out = dy.cols;
+    for (int i = 0; i < in; i++)
+        for (int j = 0; j < out; j++)
+            mat_ref(dW, i, j) += mat_at(x, 0, i) * mat_at(dy, 0, j);
+}
+
+// dx = dy @ W^T         dy:[1,out]  W:[in,out]  dx:[1,in]
+static void mat_apply_dense_backward(const Matrix& dy, const Matrix& W, Matrix& dx) {
+    int in = W.rows, out = W.cols;
+    for (int i = 0; i < in; i++) {
+        float s = 0.0f;
+        for (int j = 0; j < out; j++) s += mat_at(dy, 0, j) * mat_at(W, i, j);
+        mat_ref(dx, 0, i) = s;
+    }
+}
+
+// ============================================================================
+// SECTION 4: ACTIVATIONS
+// ============================================================================
+
+static void act_tanh(const Matrix& in, Matrix& out) {
+    int n = in.cols;
+    for (int i = 0; i < n; i++) mat_ref(out, 0, i) = tanhf_fast(mat_at(in, 0, i));
+}
+
+// dL/dz = dL/da * (1 - tanh(z)^2)  — expects the *output* a of tanh(z)
+static void act_tanh_grad(const Matrix& a, Matrix& grad) {
+    int n = a.cols;
+    for (int i = 0; i < n; i++) {
+        float v = mat_at(a, 0, i);
+        mat_ref(grad, 0, i) *= (1.0f - v * v);
+    }
+}
+
+static void act_sigmoid(const Matrix& in, Matrix& out) {
+    int n = in.cols;
+    for (int i = 0; i < n; i++) mat_ref(out, 0, i) = sigmoidf(mat_at(in, 0, i));
+}
+
+// dL/dz = dL/da * a * (1 - a)
+static void act_sigmoid_grad(const Matrix& a, Matrix& grad) {
+    int n = a.cols;
+    for (int i = 0; i < n; i++) {
+        float v = mat_at(a, 0, i);
+        mat_ref(grad, 0, i) *= v * (1.0f - v);
+    }
+}
+
+// ============================================================================
+// SECTION 5: DENSE LAYER (with Adam state)
+// ============================================================================
+
+struct Dense {
+    Matrix W;         // [in, out]
+    Matrix b;         // [1, out]
+    Matrix dW;        // [in, out]
+    Matrix db;        // [1, out]
+    Matrix mW, vW;    // Adam moments
+    Matrix mb, vb;
+    Matrix z;         // pre-activation [1, out]
+    Matrix a;         // post-activation [1, out]
+    int    in_dim;
+    int    out_dim;
+    int    adam_t;
+    bool   is_output; // sigmoid if true, tanh if false
+};
+
+static void dense_init(Dense& L, float* W, float* b, float* dW, float* db,
+                       float* mW, float* vW, float* mb, float* vb,
+                       float* z, float* a,
+                       int in_dim, int out_dim, bool is_output) {
+    L.W  = { W,  in_dim, out_dim };
+    L.b  = { b,  1,      out_dim };
+    L.dW = { dW, in_dim, out_dim };
+    L.db = { db, 1,      out_dim };
+    L.mW = { mW, in_dim, out_dim };
+    L.vW = { vW, in_dim, out_dim };
+    L.mb = { mb, 1,      out_dim };
+    L.vb = { vb, 1,      out_dim };
+    L.z  = { z,  1,      out_dim };
+    L.a  = { a,  1,      out_dim };
+    L.in_dim = in_dim;
+    L.out_dim = out_dim;
+    L.adam_t = 0;
+    L.is_output = is_output;
+
+    mat_xavier(L.W, in_dim, out_dim);
+    mat_zero(L.b);
+    mat_zero(L.dW);
+    mat_zero(L.db);
+    mat_zero(L.mW);
+    mat_zero(L.vW);
+    mat_zero(L.mb);
+    mat_zero(L.vb);
+}
+
+static void dense_forward(Dense& L, const Matrix& x) {
+    mat_apply_dense(x, L.W, L.b, L.z);
+    if (L.is_output) act_sigmoid(L.z, L.a);
+    else             act_tanh   (L.z, L.a);
+}
+
+// Backward. dy is dL/da (accumulated). Fills dx (dL/dx) and accumulates dW/db.
+static void dense_backward(Dense& L, const Matrix& x, const Matrix& dy, Matrix& dx) {
+    // Convert dL/da -> dL/dz
+    Matrix dz = { (float*)alloca(sizeof(float) * L.out_dim), 1, L.out_dim };
+    for (int i = 0; i < L.out_dim; i++) dz.p[i] = dy.p[i];
+    if (L.is_output) act_sigmoid_grad(L.a, dz);
+    else             act_tanh_grad   (L.a, dz);
+
+    // Accumulate gradients
+    mat_outer_accum(x, dz, L.dW);
+    for (int j = 0; j < L.out_dim; j++) mat_ref(L.db, 0, j) += dz.p[j];
+
+    // dx = dz @ W^T
+    mat_apply_dense_backward(dz, L.W, dx);
+}
+
+// Adam step for one layer.
+static void dense_adam(Dense& L, float lr) {
+    L.adam_t++;
+    float bc1 = 1.0f - powf(MLP_ADAM_BETA1, (float)L.adam_t);
+    float bc2 = 1.0f - powf(MLP_ADAM_BETA2, (float)L.adam_t);
+    int nW = L.W.rows * L.W.cols;
+    int nb = L.b.cols;
+
+    for (int i = 0; i < nW; i++) {
+        float g = L.dW.p[i];
+        L.mW.p[i] = MLP_ADAM_BETA1 * L.mW.p[i] + (1.0f - MLP_ADAM_BETA1) * g;
+        L.vW.p[i] = MLP_ADAM_BETA2 * L.vW.p[i] + (1.0f - MLP_ADAM_BETA2) * g * g;
+        float mhat = L.mW.p[i] / bc1;
+        float vhat = L.vW.p[i] / bc2;
+        L.W.p[i] -= lr * mhat / (sqrtf(vhat) + MLP_ADAM_EPS);
+    }
+    for (int i = 0; i < nb; i++) {
+        float g = L.db.p[i];
+        L.mb.p[i] = MLP_ADAM_BETA1 * L.mb.p[i] + (1.0f - MLP_ADAM_BETA1) * g;
+        L.vb.p[i] = MLP_ADAM_BETA2 * L.vb.p[i] + (1.0f - MLP_ADAM_BETA2) * g * g;
+        float mhat = L.mb.p[i] / bc1;
+        float vhat = L.vb.p[i] / bc2;
+        L.b.p[i] -= lr * mhat / (sqrtf(vhat) + MLP_ADAM_EPS);
+    }
+    mat_zero(L.dW);
+    mat_zero(L.db);
+}
+
+// ============================================================================
+// SECTION 6: LAYER NORMALIZATION
+// ============================================================================
+
+struct LayerNorm {
+    Matrix gamma;  // [1, d]
+    Matrix beta;   // [1, d]
+    Matrix mean_cache;   // [1, 1]
+    Matrix var_cache;    // [1, 1]
+    Matrix xhat_cache;   // [1, d]
+    int d;
+};
+
+static void ln_init(LayerNorm& L, float* g, float* b, float* mean, float* var, float* xhat, int d) {
+    L.gamma = { g, 1, d };
+    L.beta  = { b, 1, d };
+    L.mean_cache = { mean, 1, 1 };
+    L.var_cache  = { var,  1, 1 };
+    L.xhat_cache = { xhat, 1, d };
+    L.d = d;
+    for (int i = 0; i < d; i++) { L.gamma.p[i] = 1.0f; L.beta.p[i] = 0.0f; }
+}
+
+static void ln_forward(LayerNorm& L, const Matrix& x, Matrix& out) {
+    int n = L.d;
+    float mean = 0.0f;
+    for (int i = 0; i < n; i++) mean += x.p[i];
+    mean /= (float)n;
+    float var = 0.0f;
+    for (int i = 0; i < n; i++) {
+        float d = x.p[i] - mean;
+        var += d * d;
+    }
+    var /= (float)n;
+    float inv = 1.0f / sqrtf(var + 1e-5f);
+    for (int i = 0; i < n; i++) {
+        float xh = (x.p[i] - mean) * inv;
+        L.xhat_cache.p[i] = xh;
+        out.p[i] = L.gamma.p[i] * xh + L.beta.p[i];
+    }
+    L.mean_cache.p[0] = mean;
+    L.var_cache.p[0]  = var;
+}
+
+// ============================================================================
+// SECTION 7: SOFTMAX
+// ============================================================================
+
+static void softmax_rows(Matrix& m) {
+    // m: [rows, cols]; softmax over each row.
+    for (int r = 0; r < m.rows; r++) {
+        float mx = -1e30f;
+        for (int c = 0; c < m.cols; c++) if (m.p[r*m.cols + c] > mx) mx = m.p[r*m.cols + c];
+        float sum = 0.0f;
+        for (int c = 0; c < m.cols; c++) {
+            float e = expf(m.p[r*m.cols + c] - mx);
+            m.p[r*m.cols + c] = e;
+            sum += e;
+        }
+        float inv = 1.0f / sum;
+        for (int c = 0; c < m.cols; c++) m.p[r*m.cols + c] *= inv;
+    }
+}
+
+// ============================================================================
+// SECTION 8: MLP EASING REGRESSOR
+//   Architecture: 1 -> 24 -> 24 -> 1
+//   Hidden tanh, output sigmoid. Trained online with Adam + MSE.
+// ============================================================================
+
+struct MLP {
+    Dense h1, h2, out;
+    Matrix x_in;        // [1, 1]
+    Matrix dx_in;       // [1, 1]
+    Matrix dx_tmp;      // [1, 24]
+    Matrix dy;          // scratch
+};
+
+// Static buffers.
+static float mlp_W1[MLP_IN_DIM * MLP_HID1_DIM];
+static float mlp_b1[MLP_HID1_DIM];
+static float mlp_dW1[MLP_IN_DIM * MLP_HID1_DIM];
+static float mlp_db1[MLP_HID1_DIM];
+static float mlp_mW1[MLP_IN_DIM * MLP_HID1_DIM];
+static float mlp_vW1[MLP_IN_DIM * MLP_HID1_DIM];
+static float mlp_mb1[MLP_HID1_DIM];
+static float mlp_vb1[MLP_HID1_DIM];
+static float mlp_z1[MLP_HID1_DIM];
+static float mlp_a1[MLP_HID1_DIM];
+
+static float mlp_W2[MLP_HID1_DIM * MLP_HID2_DIM];
+static float mlp_b2[MLP_HID2_DIM];
+static float mlp_dW2[MLP_HID1_DIM * MLP_HID2_DIM];
+static float mlp_db2[MLP_HID2_DIM];
+static float mlp_mW2[MLP_HID1_DIM * MLP_HID2_DIM];
+static float mlp_vW2[MLP_HID1_DIM * MLP_HID2_DIM];
+static float mlp_mb2[MLP_HID2_DIM];
+static float mlp_vb2[MLP_HID2_DIM];
+static float mlp_z2[MLP_HID2_DIM];
+static float mlp_a2[MLP_HID2_DIM];
+
+static float mlp_W3[MLP_HID2_DIM * MLP_OUT_DIM];
+static float mlp_b3[MLP_OUT_DIM];
+static float mlp_dW3[MLP_HID2_DIM * MLP_OUT_DIM];
+static float mlp_db3[MLP_OUT_DIM];
+static float mlp_mW3[MLP_HID2_DIM * MLP_OUT_DIM];
+static float mlp_vW3[MLP_HID2_DIM * MLP_OUT_DIM];
+static float mlp_mb3[MLP_OUT_DIM];
+static float mlp_vb3[MLP_OUT_DIM];
+static float mlp_z3[MLP_OUT_DIM];
+static float mlp_a3[MLP_OUT_DIM];
+
+static MLP mlp;
+
+static void mlp_init() {
+    dense_init(mlp.h1,  mlp_W1,  mlp_b1,  mlp_dW1,  mlp_db1,
+               mlp_mW1,  mlp_vW1,  mlp_mb1,  mlp_vb1,  mlp_z1,  mlp_a1,
+               MLP_IN_DIM,  MLP_HID1_DIM, false);
+    dense_init(mlp.h2,  mlp_W2,  mlp_b2,  mlp_dW2,  mlp_db2,
+               mlp_mW2,  mlp_vW2,  mlp_mb2,  mlp_vb2,  mlp_z2,  mlp_a2,
+               MLP_HID1_DIM, MLP_HID2_DIM, false);
+    dense_init(mlp.out, mlp_W3,  mlp_b3,  mlp_dW3,  mlp_db3,
+               mlp_mW3,  mlp_vW3,  mlp_mb3,  mlp_vb3,  mlp_z3,  mlp_a3,
+               MLP_HID2_DIM, MLP_OUT_DIM,  true);
+
+    static float x_in_buf[MLP_IN_DIM];
+    static float dx_in_buf[MLP_IN_DIM];
+    static float dx_tmp_buf[MLP_HID2_DIM];
+    mlp.x_in   = { x_in_buf,   1, MLP_IN_DIM };
+    mlp.dx_in  = { dx_in_buf,  1, MLP_IN_DIM };
+    mlp.dx_tmp = { dx_tmp_buf, 1, MLP_HID2_DIM };
+}
+
+static float mlp_forward(float t) {
+    mlp.x_in.p[0] = t;
+    dense_forward(mlp.h1, mlp.x_in);
+    dense_forward(mlp.h2, mlp.h1.a);
+    dense_forward(mlp.out, mlp.h2.a);
+    return mlp.out.a.p[0];
+}
+
+// One training step: predict(t), compare to target, backprop, Adam.
+static void mlp_train_step(float t, float target) {
+    float y = mlp_forward(t);
+    float dL_dy = 2.0f * (y - target);
+
+    // Backward through out layer
+    static float dy_buf[MLP_OUT_DIM];
+    Matrix dy = { dy_buf, 1, MLP_OUT_DIM };
+    dy_buf[0] = dL_dy;
+    dense_backward(mlp.out, mlp.h2.a, dy, mlp.dx_tmp);
+
+    // Backward through h2
+    dense_backward(mlp.h2, mlp.h1.a, mlp.dx_tmp, mlp.dx_in);
+
+    // Backward through h1
+    dense_backward(mlp.h1, mlp.x_in, mlp.dx_in, mlp.dx_in); // dx_in reused; fine
+
+    dense_adam(mlp.out, MLP_LR);
+    dense_adam(mlp.h2,  MLP_LR);
+    dense_adam(mlp.h1,  MLP_LR);
+}
+
+// ============================================================================
+// SECTION 9: TRANSFORMER BLOCK (single-head, for smoothness prior)
+//   Structure: LN -> Attention -> +res -> LN -> FFN -> +res
+//   Initialized near-identity so it acts as a gentle smoother.
+// ============================================================================
+
+struct Transformer {
+    LayerNorm ln1;
+    LayerNorm ln2;
+    // QKV projections: [d, d]
+    Matrix Wq, Wk, Wv, Wo;
+    // FFN: [d, ffn] and [ffn, d]
+    Matrix W1, W2;
+    // Cached activations
+    Matrix x_in;      // [seq, d]
+    Matrix Q, K, V;   // [seq, d]
+    Matrix attn;      // [seq, seq]
+    Matrix attn_out;  // [seq, d]
+    Matrix proj_out;  // [seq, d]
+    Matrix res1;      // [seq, d]
+    Matrix ffn_in;    // [seq, d] (post-LN2)
+    Matrix ffn_h;     // [seq, ffn]
+    Matrix ffn_out;   // [seq, d]
+    Matrix res2;      // [seq, d]
+};
+
+// Static buffers.
+static float tr_ln1_g[TR_D_MODEL],  tr_ln1_b[TR_D_MODEL];
+static float tr_ln1_mean[1],        tr_ln1_var[1], tr_ln1_xhat[TR_D_MODEL];
+static float tr_ln2_g[TR_D_MODEL],  tr_ln2_b[TR_D_MODEL];
+static float tr_ln2_mean[1],        tr_ln2_var[1], tr_ln2_xhat[TR_D_MODEL];
+
+static float tr_Wq[TR_D_MODEL * TR_D_MODEL];
+static float tr_Wk[TR_D_MODEL * TR_D_MODEL];
+static float tr_Wv[TR_D_MODEL * TR_D_MODEL];
+static float tr_Wo[TR_D_MODEL * TR_D_MODEL];
+static float tr_W1[TR_D_MODEL * TR_FFN_DIM];
+static float tr_W2[TR_FFN_DIM * TR_D_MODEL];
+
+static float tr_x_in   [TR_SEQ_LEN * TR_D_MODEL];
+static float tr_Q      [TR_SEQ_LEN * TR_D_MODEL];
+static float tr_K      [TR_SEQ_LEN * TR_D_MODEL];
+static float tr_V      [TR_SEQ_LEN * TR_D_MODEL];
+static float tr_attn   [TR_SEQ_LEN * TR_SEQ_LEN];
+static float tr_attn_o [TR_SEQ_LEN * TR_D_MODEL];
+static float tr_proj_o [TR_SEQ_LEN * TR_D_MODEL];
+static float tr_res1   [TR_SEQ_LEN * TR_D_MODEL];
+static float tr_ffn_in [TR_SEQ_LEN * TR_D_MODEL];
+static float tr_ffn_h  [TR_SEQ_LEN * TR_FFN_DIM];
+static float tr_ffn_o  [TR_SEQ_LEN * TR_D_MODEL];
+static float tr_res2   [TR_SEQ_LEN * TR_D_MODEL];
+
+static Transformer tr;
+
+static void transformer_init() {
+    tr.ln1 = {};
+    tr.ln2 = {};
+    ln_init(tr.ln1, tr_ln1_g, tr_ln1_b, tr_ln1_mean, tr_ln1_var, tr_ln1_xhat, TR_D_MODEL);
+    ln_init(tr.ln2, tr_ln2_g, tr_ln2_b, tr_ln2_mean, tr_ln2_var, tr_ln2_xhat, TR_D_MODEL);
+
+    tr.Wq = { tr_Wq, TR_D_MODEL, TR_D_MODEL };
+    tr.Wk = { tr_Wk, TR_D_MODEL, TR_D_MODEL };
+    tr.Wv = { tr_Wv, TR_D_MODEL, TR_D_MODEL };
+    tr.Wo = { tr_Wo, TR_D_MODEL, TR_D_MODEL };
+    tr.W1 = { tr_W1, TR_D_MODEL, TR_FFN_DIM };
+    tr.W2 = { tr_W2, TR_FFN_DIM, TR_D_MODEL };
+
+    // Near-identity init for projections: Q,K,V = I + eps, so attention
+    // starts out as essentially "copy the input". This is critical — without
+    // it, a randomly-initialized transformer on a single scalar produces
+    // garbage. With it, the block starts as a gentle smoother and only
+    // drifts if we (we don't) retrain it.
+    mat_zero(tr.Wq); mat_zero(tr.Wk); mat_zero(tr.Wv); mat_zero(tr.Wo);
+    for (int i = 0; i < TR_D_MODEL; i++) {
+        tr.Wq.p[i*TR_D_MODEL + i] = 1.0f + 0.02f * rng_normal();
+        tr.Wk.p[i*TR_D_MODEL + i] = 1.0f + 0.02f * rng_normal();
+        tr.Wv.p[i*TR_D_MODEL + i] = 1.0f + 0.02f * rng_normal();
+        tr.Wo.p[i*TR_D_MODEL + i] = 1.0f + 0.02f * rng_normal();
+    }
+
+    // FFN weights are zero: block starts as exact identity. Safe.
+    mat_zero(tr.W1); mat_zero(tr.W2);
+
+    tr.x_in   = { tr_x_in,   TR_SEQ_LEN, TR_D_MODEL };
+    tr.Q      = { tr_Q,      TR_SEQ_LEN, TR_D_MODEL };
+    tr.K      = { tr_K,      TR_SEQ_LEN, TR_D_MODEL };
+    tr.V      = { tr_V,      TR_SEQ_LEN, TR_D_MODEL };
+    tr.attn   = { tr_attn,   TR_SEQ_LEN, TR_SEQ_LEN };
+    tr.attn_out = { tr_attn_o, TR_SEQ_LEN, TR_D_MODEL };
+    tr.proj_out = { tr_proj_o, TR_SEQ_LEN, TR_D_MODEL };
+    tr.res1   = { tr_res1,   TR_SEQ_LEN, TR_D_MODEL };
+    tr.ffn_in = { tr_ffn_in, TR_SEQ_LEN, TR_D_MODEL };
+    tr.ffn_h  = { tr_ffn_h,  TR_SEQ_LEN, TR_FFN_DIM };
+    tr.ffn_out = { tr_ffn_o, TR_SEQ_LEN, TR_D_MODEL };
+    tr.res2   = { tr_res2,   TR_SEQ_LEN, TR_D_MODEL };
+}
+
+// Sinusoidal positional encoding added into x_in.
+static void transformer_add_positional(Matrix& x) {
+    for (int pos = 0; pos < x.rows; pos++) {
+        for (int i = 0; i < x.cols; i += 2) {
+            float freq = 1.0f / powf(10000.0f, (float)i / (float)x.cols);
+            x.p[pos*x.cols + i] += sinf((float)pos * freq) * 0.05f;
+            if (i + 1 < x.cols)
+                x.p[pos*x.cols + i + 1] += cosf((float)pos * freq) * 0.05f;
+        }
+    }
+}
+
+// Matrix multiply for [r1, c1] @ [c1, c2] -> [r1, c2]. Assumes correctly sized.
+static void matmul(const Matrix& A, const Matrix& B, Matrix& C) {
+    int r1 = A.rows, c1 = A.cols, c2 = B.cols;
+    for (int i = 0; i < r1; i++) {
+        for (int j = 0; j < c2; j++) {
+            float s = 0.0f;
+            for (int k = 0; k < c1; k++) s += A.p[i*c1 + k] * B.p[k*c2 + j];
+            C.p[i*c2 + j] = s;
+        }
+    }
+}
+
+// Transformer forward on a sequence of scalars (brightness history).
+// Input: seq of TR_SEQ_LEN floats in [0,1].
+// Output: predicted next brightness in [0,1].
+static float transformer_forward(const float* seq_in) {
+    // Embed scalars into d_model dimensions: each scalar -> vector of
+    // repeated values scaled by a learnable-ish fixed pattern.
+    for (int pos = 0; pos < TR_SEQ_LEN; pos++) {
+        float v = seq_in[pos];
+        for (int d = 0; d < TR_D_MODEL; d++) {
+            tr.x_in.p[pos*TR_D_MODEL + d] = v * (1.0f + 0.1f * sinf((float)(d+1)));
+        }
+    }
+    transformer_add_positional(tr.x_in);
+
+    // ---- Block 1: LN -> Attention ----
+    // Apply LN to each row independently. We'll do it row-by-row into a temp.
+    static float ln1_out_buf[TR_SEQ_LEN * TR_D_MODEL];
+    Matrix ln1_out = { ln1_out_buf, TR_SEQ_LEN, TR_D_MODEL };
+    for (int pos = 0; pos < TR_SEQ_LEN; pos++) {
+        Matrix row_in  = { tr.x_in.p  + pos*TR_D_MODEL, 1, TR_D_MODEL };
+        Matrix row_out = { ln1_out.p + pos*TR_D_MODEL, 1, TR_D_MODEL };
+        ln_forward(tr.ln1, row_in, row_out);
+    }
+
+    // Q, K, V = ln1_out @ W{q,k,v}
+    matmul(ln1_out, tr.Wq, tr.Q);
+    matmul(ln1_out, tr.Wk, tr.K);
+    matmul(ln1_out, tr.Wv, tr.V);
+
+    // Attention scores = Q @ K^T / sqrt(d)
+    static float Kt_buf[TR_D_MODEL * TR_SEQ_LEN];
+    Matrix Kt = { Kt_buf, TR_D_MODEL, TR_SEQ_LEN };
+    for (int i = 0; i < TR_SEQ_LEN; i++)
+        for (int j = 0; j < TR_D_MODEL; j++)
+            Kt.p[j*TR_SEQ_LEN + i] = tr.K.p[i*TR_D_MODEL + j];
+
+    matmul(tr.Q, Kt, tr.attn);
+    float scale = 1.0f / sqrtf((float)TR_D_MODEL);
+    for (int i = 0; i < TR_SEQ_LEN * TR_SEQ_LEN; i++) tr.attn.p[i] *= scale;
+    softmax_rows(tr.attn);
+
+    // attn_out = attn @ V
+    matmul(tr.attn, tr.V, tr.attn_out);
+
+    // proj_out = attn_out @ Wo
+    matmul(tr.attn_out, tr.Wo, tr.proj_out);
+
+    // Residual: res1 = x_in + proj_out
+    for (int i = 0; i < TR_SEQ_LEN * TR_D_MODEL; i++)
+        tr.res1.p[i] = tr.x_in.p[i] + tr.proj_out.p[i];
+
+    // ---- Block 2: LN -> FFN (residual) ----
+    static float ln2_out_buf[TR_SEQ_LEN * TR_D_MODEL];
+    Matrix ln2_out = { ln2_out_buf, TR_SEQ_LEN, TR_D_MODEL };
+    for (int pos = 0; pos < TR_SEQ_LEN; pos++) {
+        Matrix row_in  = { tr.res1.p  + pos*TR_D_MODEL, 1, TR_D_MODEL };
+        Matrix row_out = { ln2_out.p  + pos*TR_D_MODEL, 1, TR_D_MODEL };
+        ln_forward(tr.ln2, row_in, row_out);
+    }
+
+    matmul(ln2_out, tr.W1, tr.ffn_h);
+    // ReLU on FFN hidden
+    for (int i = 0; i < TR_SEQ_LEN * TR_FFN_DIM; i++)
+        if (tr.ffn_h.p[i] < 0.0f) tr.ffn_h.p[i] = 0.0f;
+    matmul(tr.ffn_h, tr.W2, tr.ffn_out);
+
+    // Residual: res2 = res1 + ffn_out
+    for (int i = 0; i < TR_SEQ_LEN * TR_D_MODEL; i++)
+        tr.res2.p[i] = tr.res1.p[i] + tr.ffn_out.p[i];
+
+    // Read out the last position, mean over d_model. That's our scalar.
+    float out = 0.0f;
+    int last = (TR_SEQ_LEN - 1) * TR_D_MODEL;
+    for (int d = 0; d < TR_D_MODEL; d++) out += tr.res2.p[last + d];
+    out /= (float)TR_D_MODEL;
+    return clampf(out, 0.0f, 1.0f);
+}
+
+// ============================================================================
+// SECTION 10: 1-D KALMAN FILTER
+// ============================================================================
+
+struct Kalman {
+    float x;    // state estimate
+    float P;    // covariance
+    float Q;    // process noise
+    float R;    // measurement noise
+};
+
+static void kalman_init(Kalman& k, float init_x, float init_P) {
+    k.x = init_x;
+    k.P = init_P;
+    k.Q = KALMAN_Q;
+    k.R = KALMAN_R;
+}
+
+static float kalman_step(Kalman& k, float z) {
+    // Predict
+    k.P += k.Q;
+    // Update
+    float K = k.P / (k.P + k.R);
+    k.x = k.x + K * (z - k.x);
+    k.P = (1.0f - K) * k.P;
+    return k.x;
+}
+
+// ============================================================================
+// SECTION 11: EMA + SLEW-RATE LIMITER
+// ============================================================================
+
+struct Smoother {
+    float ema;
+    float last_out;
+    float alpha;
+    float max_slew_per_ms;
+};
+
+static void smoother_init(Smoother& s) {
+    s.ema = 0.0f;
+    s.last_out = 0.0f;
+    s.alpha = EMA_ALPHA;
+    s.max_slew_per_ms = MAX_SLEW_PER_MS;
+}
+
+static float smoother_step(Smoother& s, float in, float dt_ms) {
+    if (s.ema == 0.0f) s.ema = in;  // seed
+    s.ema = s.alpha * in + (1.0f - s.alpha) * s.ema;
+    float max_step = s.max_slew_per_ms * dt_ms;
+    float delta = s.ema - s.last_out;
+    if (delta >  max_step) delta =  max_step;
+    if (delta < -max_step) delta = -max_step;
+    s.last_out += delta;
+    return s.last_out;
+}
+
+// ============================================================================
+// SECTION 12: LED DRIVER
+// ============================================================================
+
+struct LedDriver {
+    int pin;
+    uint8_t r, g, b;
+};
+
+static LedDriver led = { RGB_LED_PIN, 0, 0, 0 };
+
+static void led_apply(uint8_t r, uint8_t g, uint8_t b) {
+    led.r = r; led.g = g; led.b = b;
+    neopixelWrite(led.pin, r, g, b);
+}
+
+// Apply brightness (0..1) to warm white via gamma LUT.
+static void led_apply_brightness(float brightness) {
+    brightness = clampf(brightness, 0.0f, 1.0f);
+    uint8_t idxR = (uint8_t)clampf((float)WARM_WHITE_R * brightness, 0.0f, 255.0f);
+    uint8_t idxG = (uint8_t)clampf((float)WARM_WHITE_G * brightness, 0.0f, 255.0f);
+    uint8_t idxB = (uint8_t)clampf((float)WARM_WHITE_B * brightness, 0.0f, 255.0f);
+    led_apply(gamma8[idxR], gamma8[idxG], gamma8[idxB]);
+}
+
+// ============================================================================
+// SECTION 13: NEURAL EASING CONTROLLER
+//   Blends MLP + transformer prediction, filters through Kalman + EMA.
+// ============================================================================
+
+struct NeuroEaser {
+    Kalman   kalman;
+    Smoother smoother;
+    float    history[TR_SEQ_LEN];
+    int      hist_idx;
+    float    last_pred;
+    uint32_t last_ms;
+};
+
+static NeuroEaser easer;
+
+static void easer_init() {
+    kalman_init(easer.kalman, 0.0f, 1.0f);
+    smoother_init(easer.smoother);
+    for (int i = 0; i < TR_SEQ_LEN; i++) easer.history[i] = 0.0f;
+    easer.hist_idx = 0;
+    easer.last_pred = 0.0f;
+    easer.last_ms = millis();
+}
+
+// Returns eased value in [0,1] for time fraction t in [0,1].
+static float easer_compute(float t) {
+    t = clampf(t, 0.0f, 1.0f);
+
+    // MLP prediction
+    float mlp_out = mlp_forward(t);
+    if (isnan(mlp_out) || isinf(mlp_out)) mlp_out = smoothstep01(t);
+
+    // Transformer prediction (on the recent history window)
+    float tr_out = transformer_forward(easer.history);
+    if (isnan(tr_out) || isinf(tr_out)) tr_out = easer.last_pred;
+
+    // Blend: 85% MLP (the actually-trained one), 15% transformer smoother.
+    float blended = 0.85f * mlp_out + 0.15f * tr_out;
+
+    // Guard against bad predictions
+    if (isnan(blended) || isinf(blended)) blended = smoothstep01(t);
+
+    // Kalman filter
+    float filtered = kalman_step(easer.kalman, blended);
+
+    // Update history buffer (circular)
+    easer.history[easer.hist_idx] = filtered;
+    easer.hist_idx = (easer.hist_idx + 1) % TR_SEQ_LEN;
+
+    easer.last_pred = filtered;
+    return clampf(filtered, 0.0f, 1.0f);
+}
+
+// Feed the smoother + LED with a target value.
+static void easer_apply(float value) {
+    uint32_t now = millis();
+    float dt_ms = (float)(now - easer.last_ms);
+    if (dt_ms <= 0.0f) dt_ms = 1.0f;
+    if (dt_ms > 100.0f) dt_ms = 100.0f;
+    easer.last_ms = now;
+
+    float smoothed = smoother_step(easer.smoother, value, dt_ms);
+    led_apply_brightness(smoothed);
+}
+
+// ============================================================================
+// SECTION 14: NON-BLOCKING STATE MACHINE
+// ============================================================================
+
+enum State {
+    ST_BOOT,
+    ST_FADE_IN,
+    ST_HOLD_BRIGHT,
+    ST_FADE_DIM,
+    ST_HOLD_DIM,
+    ST_FADE_OUT,
+    ST_HOLD_SLEEP
+};
+
+struct Controller {
+    State state;
+    uint32_t state_start_ms;
+    uint32_t state_duration_ms;
+    float target_start;
+    float target_end;
+};
+
+static Controller ctrl;
+
+static void ctrl_enter(State s, uint32_t duration, float from, float to) {
+    ctrl.state = s;
+    ctrl.state_start_ms = millis();
+    ctrl.state_duration_ms = duration;
+    ctrl.target_start = from;
+    ctrl.target_end = to;
+}
+
+static void ctrl_init() {
+    ctrl_enter(ST_FADE_IN, FADE_IN_MS, OFF_LEVEL, FULL_LEVEL);
+}
+
+static void ctrl_tick() {
+    uint32_t now = millis();
+    uint32_t elapsed = now - ctrl.state_start_ms;
+
+    switch (ctrl.state) {
+        case ST_FADE_IN:
+        case ST_FADE_DIM:
+        case ST_FADE_OUT: {
+            float t = (float)elapsed / (float)ctrl.state_duration_ms;
+            if (t >= 1.0f) t = 1.0f;
+            float eased = easer_compute(t);
+            float level = lerpf(ctrl.target_start, ctrl.target_end, eased);
+            easer_apply(level);
+
+            if (elapsed >= ctrl.state_duration_ms) {
+                if (ctrl.state == ST_FADE_IN) {
+                    ctrl_enter(ST_HOLD_BRIGHT, HOLD_BRIGHT_MS, FULL_LEVEL, FULL_LEVEL);
+                } else if (ctrl.state == ST_FADE_DIM) {
+                    ctrl_enter(ST_HOLD_DIM, HOLD_DIM_MS, DIM_LEVEL, DIM_LEVEL);
+                } else {
+                    ctrl_enter(ST_HOLD_SLEEP, HOLD_SLEEP_MS, OFF_LEVEL, OFF_LEVEL);
+                }
+            }
+            break;
+        }
+        case ST_HOLD_BRIGHT: {
+            easer_apply(FULL_LEVEL);
+            if (elapsed >= ctrl.state_duration_ms)
+                ctrl_enter(ST_FADE_DIM, FADE_DIM_MS, FULL_LEVEL, DIM_LEVEL);
+            break;
+        }
+        case ST_HOLD_DIM: {
+            easer_apply(DIM_LEVEL);
+            if (elapsed >= ctrl.state_duration_ms)
+                ctrl_enter(ST_FADE_OUT, FADE_OUT_MS, DIM_LEVEL, OFF_LEVEL);
+            break;
+        }
+        case ST_HOLD_SLEEP: {
+            easer_apply(OFF_LEVEL);
+            if (elapsed >= ctrl.state_duration_ms)
+                ctrl_enter(ST_FADE_IN, FADE_IN_MS, OFF_LEVEL, FULL_LEVEL);
+            break;
+        }
+        default:
+            ctrl_enter(ST_FADE_IN, FADE_IN_MS, OFF_LEVEL, FULL_LEVEL);
+            break;
+    }
+}
+
+// ============================================================================
+// SECTION 15: TELEMETRY
+// ============================================================================
+
+static void print_training_summary() {
+    Serial.println();
+    Serial.println(F("=== NEURO_LUX telemetry ==="));
+    Serial.print(F("  MLP: 1->24->24->1, tanh/sigmoid, Adam"));
+    Serial.println();
+    Serial.print(F("  Training steps: "));
+    Serial.println(MLP_TRAIN_STEPS);
+    Serial.print(F("  Transformer: d_model="));
+    Serial.print(TR_D_MODEL);
+    Serial.print(F(", seq="));
+    Serial.print(TR_SEQ_LEN);
+    Serial.print(F(", 1 head, residual+LN"));
+    Serial.println();
+    Serial.print(F("  Filtering: Kalman(Q="));
+    Serial.print(KALMAN_Q);
+    Serial.print(F(", R="));
+    Serial.print(KALMAN_R);
+    Serial.print(F(") + EMA(a="));
+    Serial.print(EMA_ALPHA);
+    Serial.print(F(") + slew="));
+    Serial.print(MAX_SLEW_PER_MS);
+    Serial.println(F(" units/ms"));
+    Serial.println(F("==========================="));
+    Serial.println();
+}
+
+// Compare AI easing against analytic smoothstep at N sample points.
+static void print_easing_quality() {
+    Serial.println(F("AI easing vs. analytic smoothstep:"));
+    float err_sum = 0.0f;
+    int N = 11;
+    for (int i = 0; i < N; i++) {
+        float t = (float)i / (float)(N - 1);
+        float ai  = mlp_forward(t);
+        float ref = smoothstep01(t);
+        float e = fabsf(ai - ref);
+        err_sum += e;
+        Serial.print(F("  t="));
+        Serial.print(t, 2);
+        Serial.print(F("  ai="));
+        Serial.print(ai, 4);
+        Serial.print(F("  ref="));
+        Serial.print(ref, 4);
+        Serial.print(F("  err="));
+        Serial.println(e, 4);
+    }
+    Serial.print(F("  mean abs error: "));
+    Serial.println(err_sum / (float)N, 5);
+    Serial.println();
+}
+
+// ============================================================================
+// SECTION 16: SETUP & LOOP
+// ============================================================================
+
+void setup() {
+    Serial.begin(SERIAL_BAUD);
+    delay(200);
+    Serial.println();
+    Serial.println(F("NEURO_LUX v1.0 booting..."));
+    Serial.println();
+
+    // Hardware
+    pinMode(RGB_LED_PIN, OUTPUT);
+    led_apply(0, 0, 0);
+
+    // Neural network init
+    Serial.println(F("Initializing MLP..."));
+    mlp_init();
+    Serial.println(F("Initializing transformer..."));
+    transformer_init();
+
+    // Train the MLP on the analytic smoothstep curve
+    Serial.println(F("Training MLP on smoothstep..."));
+    uint32_t train_start = millis();
+    for (int step = 0; step < MLP_TRAIN_STEPS; step++) {
+        float t = rng_unit();
+        float target = smoothstep01(t);
+        mlp_train_step(t, target);
+    }
+    uint32_t train_ms = millis() - train_start;
+    Serial.print(F("  training time: "));
+    Serial.print(train_ms);
+    Serial.println(F(" ms"));
+
+    // Report quality
+    print_easing_quality();
+
+    // Controller
+    easer_init();
+    ctrl_init();
+
+    print_training_summary();
+    Serial.println(F("Entering main loop."));
+    Serial.println();
+}
+
+void loop() {
+    ctrl_tick();
+    // Small yield to let WiFi/BLE stacks breathe (harmless without them).
+    delay(1);
+}
